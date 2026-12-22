@@ -33,7 +33,7 @@ def main():
     root=pathlib.Path(__file__).resolve().parents[1]
     out=root/"build-output"; log=(out/"build.log").read_text(errors="replace")
     log=re.sub(r"\x1b\[[0-9;]*m","",log)
-    images=list((root/".esphome/build").rglob("firmware.factory.bin"))
+    images=list((root/"variants/.esphome/build").rglob("firmware.factory.bin")) + list((root/".esphome/build").rglob("firmware.factory.bin"))
     if len(images)!=1: raise ValueError(f"Expected one factory image, got {len(images)}")
     raw=images[0].read_bytes();(out/"firmware.factory.bin").write_bytes(raw)
     fw=re.search(r"INFO Checking ESP-IDF (\d+\.\d+\.\d+) framework",log)
