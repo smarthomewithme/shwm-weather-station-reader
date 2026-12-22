@@ -4,6 +4,8 @@ on:
   push:
     paths:
       - '.github/workflows/weather-factory.yml'
+      - 'tools/**'
+      - 'SHWM-Weather-Station-Reader-1.0.0-factory.yaml'
 permissions:
   contents: read
 jobs:
