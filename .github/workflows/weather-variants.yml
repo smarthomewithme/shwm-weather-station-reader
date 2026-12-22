@@ -1,0 +1,44 @@
+name: Weather Station Reader board matrix
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'variants/**'
+      - 'tools/package_variant.py'
+      - '.github/workflows/weather-variants.yml'
+permissions:
+  contents: read
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        board: [esp32c3-supermini, xiao-esp32s3, esp32s3-devkitc-1-n8, xiao-esp32c6]
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate and compile selected board
+        shell: bash
+        env:
+          BOARD: ${{ matrix.board }}
+        run: |
+          set -euxo pipefail
+          mkdir -p build-output
+          image=ghcr.io/esphome/esphome:2026.12.2
+          docker pull "$image"
+          docker image inspect --format '{{json .RepoDigests}}' "$image" > build-output/docker-image.txt
+          yaml="variants/$BOARD.yaml"
+          docker run --rm -v "$PWD:/config" "$image" config "$yaml" 2>&1 | tee build-output/validation.log
+          docker run --rm -v "$PWD:/config" "$image" compile "$yaml" 2>&1 | tee build-output/build.log
+      - name: Package actual selected board firmware
+        env:
+          BOARD: ${{ matrix.board }}
+        run: python3 tools/package_variant.py --board "$BOARD"
+      - name: Retain board candidate and diagnostic log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: shwm-weather-${{ matrix.board }}-candidate
+          path: build-output/
+          if-no-files-found: warn

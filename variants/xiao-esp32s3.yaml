@@ -1,0 +1,1092 @@
+# SHWM Weather Station Reader v1.0.0 - EM3390-TX VER1.5, xiao-esp32s3 + CC1101.
+# First public source version. Based on the field-tested v0.4.5 RC RF profile.
+# Full firmware compilation and hardware acceptance of this revision are pending.
+# USB factory candidate. No Wi-Fi credentials, static API key or OTA.
+# No RF scanning or transmission; fixed 433.92 MHz, 33-byte receive profile.
+# Protocol reference: https://github.com/merbanan/rtl_433/blob/master/src/devices/emax.c
+# Calibration of wind, gust, rainfall, UV and light remains provisional.
+# Rain Detected means a new measured counter tip, not instant detection of drizzle.
+# Offline archive: 64 accepted cycles, diagnostic replay only, not HA history.
+# Keep Wi-Fi/API/OTA secrets private. See README for installation and migration.
+
+esphome:
+  name: shwm-weather-reader
+  name_add_mac_suffix: true
+  friendly_name: SHWM Weather Station Reader
+  project:
+    name: shwm.weather_station_reader
+    version: "1.0.0"
+  compile_process_limit: 1
+  environment_variables:
+    ESPHOME_PCH_ENABLE: "0"
+  on_boot:
+    priority: -100
+    then:
+      - lambda: |-
+          ++id(boot_number);
+          id(auto_recovery_control).publish_state(id(auto_recovery_enabled));
+          id(recovery_anchor_ms)=millis();
+          id(station_power_estimate).publish_state("Unknown - waiting for signal");
+          id(station_recovery_status).publish_state("Waiting for station");
+          const auto &hist=id(recovery_history);
+          id(station_recovery_count).publish_state(hist[0]);
+          if(hist[0] && hist[1]<=0xFFFFu && hist[2]<=0xFFFFu) {
+            char event[80];
+            snprintf(event,sizeof(event),"%03X/%u -> %03X/%u | flags=%X",unsigned(hist[1]&0xFFFu),unsigned(hist[1]>>12),unsigned(hist[2]&0xFFFu),unsigned(hist[2]>>12),unsigned(hist[3]&15u));
+            id(station_last_recovery).publish_state(event);
+          } else id(station_last_recovery).publish_state("None");
+          auto &a = id(offline_archive);
+          if (a[0] >= 64 || a[1] > 64) a.fill(0);
+          if (id(station_key) != 0xFFFFFFFFu && id(station_key) > 0xFFFFu) id(station_key)=0xFFFFFFFFu;
+          if (id(station_key) != 0xFFFFFFFFu) {
+            const unsigned st=unsigned(id(station_key)&0xFFFu), ch=unsigned(id(station_key)>>12);
+            char ident[16], selection[8];
+            snprintf(ident,sizeof(ident),"%03X / CH%u",st,ch);
+            snprintf(selection,sizeof(selection),"%03X/%u",st,ch);
+            id(station_identity).publish_state(ident);
+            id(station_select_input).publish_state(selection);
+            id(valid_model).publish_state("WAITING FOR LOCKED STATION");
+            ESP_LOGI("EM3390","RF LOCK id=%03X ch=%u source=restore",st,ch);
+          } else {
+            id(station_identity).publish_state("Unlocked");
+            id(station_select_input).publish_state("");
+            id(valid_model).publish_state("WAITING FOR STATION");
+          }
+          ESP_LOGI("EM3390", "BOOT v1.0.0 boot=%lu saved=%lu overwritten=%lu", (unsigned long)id(boot_number), (unsigned long)a[1], (unsigned long)a[2]);
+
+esp32:
+  variant: esp32s3
+  flash_size: 8MB
+  flash_mode: dio
+  flash_frequency: 40MHz
+  framework:
+    type: esp-idf
+    advanced:
+      compiler_optimization: DEBUG
+      
+logger:
+  level: DEBUG
+  initial_level: INFO
+  baud_rate: 115200
+  hardware_uart: USB_SERIAL_JTAG
+
+api:
+  reboot_timeout: 0s
+  encryption: {}
+
+provisioning:
+  timeout: 10min
+
+improv_serial:
+
+# No network OTA in this factory candidate. Update through trusted USB only.
+
+wifi:
+  # The user provisions Wi-Fi through Improv over their USB cable.
+  fast_connect: true
+  post_connect_roaming: false
+  power_save_mode: none
+  # Preserve autonomous RF capture when the access point is unavailable.
+  reboot_timeout: 0s
+  on_connect:
+    - lambda: |-
+        if (id(wifi_lost)) ESP_LOGI("EM3390", "WiFi recovered after %lu ms", (unsigned long)(millis()-id(wifi_lost_ms)));
+        id(wifi_lost)=false;
+    - logger.log: "EM3390 WIFI CONNECTED"
+  on_disconnect:
+    - lambda: |-
+        if (!id(wifi_lost)) {
+          id(wifi_lost)=true;
+          id(wifi_lost_ms)=millis();
+          ++id(wifi_disconnects);
+        }
+        id(api_online)=false;
+    - logger.log: "EM3390 WIFI DISCONNECTED"
+
+preferences:
+  flash_write_interval: 60s
+
+spi:
+  clk_pin: GPIO7
+  mosi_pin: GPIO9
+  miso_pin: GPIO8
+
+# GDO0 GPIO2; GDO2 not connected. CC1101 3.3V only.
+cc1101:
+  id: radio
+  cs_pin: GPIO1
+  gdo0_pin:
+    number: GPIO2
+  frequency: 433.92MHz
+  modulation_type: 2-FSK
+  symbol_rate: 11111
+  filter_bandwidth: 325kHz
+  fsk_deviation: 47.6kHz
+  rx_attenuation: 0dB
+  manchester: false
+  packet_mode: true
+  packet_length: 33
+  sync_mode: "16/16"
+  sync1: 0xCA
+  sync0: 0x54
+  crc_enable: false
+  whitening: false
+  bs_limit: "6.25%"
+  bs_post_ki: Same
+  bs_post_kp: Same
+  on_packet:
+    then:
+      - lambda: |-
+          ++id(rx_count);
+          const uint32_t now=millis();
+          // BEGIN RF RAW DIAGNOSTICS (no changes to acceptance criteria).
+          enum RejectReason : unsigned {
+            R_LENGTH, R_HEADER, R_CHANNEL, R_WEAK, R_CHECKSUM,
+            R_TAIL, R_FILLER, R_RANGE, R_FOREIGN, R_COUNT
+          };
+          const char *const reason_names[R_COUNT]={
+            "length","header","channel","weak","checksum","tail","filler","range","foreign"
+          };
+          // Independent budgets per reason and RSSI class: strong/weak noise
+          // cannot consume all samples for other categories.
+          // At most 6 strong + 2 weak samples per reason per 60s bucket window.
+          // Also space samples >= 5s (strong) / 15s (weak) per bucket.
+          struct RawBudget {
+            bool started=false, logged=false; uint32_t window=0, last=0; unsigned used=0;
+          };
+          static std::array<RawBudget, R_COUNT*2> raw_budgets{};
+          auto raw_reject=[&](RejectReason reason) {
+            ++id(raw_reject_counts)[unsigned(reason)];
+            const bool strong=rssi>=-75.0f;
+            auto &budget=raw_budgets[unsigned(reason)*2u+(strong?0u:1u)];
+            const unsigned cap=strong?6u:2u;
+            const uint32_t spacing=strong?5000u:15000u;
+            if(!budget.started || uint32_t(now-budget.window)>=60000u) {
+              budget.started=true; budget.window=now; budget.used=0;
+            }
+            if(budget.used>=cap || (budget.logged && uint32_t(now-budget.last)<spacing)) {
+              ++id(raw_suppressed_count); return;
+            }
+            ++budget.used; budget.logged=true; budget.last=now; ++id(raw_logged_count);
+            // Bound stack use and log length even for unexpected packet sizes.
+            const unsigned n=x.size()>64u?64u:unsigned(x.size());
+            char raw_hex[129]; const char *digits="0123456789ABCDEF";
+            for(unsigned j=0;j<n;++j) {
+              raw_hex[2*j]=digits[x[j]>>4]; raw_hex[2*j+1]=digits[x[j]&15u];
+            }
+            raw_hex[2*n]=0;
+            // "locked_hint" is a header resemblance only, NOT transmitter authentication.
+            const bool hint=x.size()>=4u && x[0]==0xAA && !(x[1]&0xF0) &&
+              id(station_key)!=0xFFFFFFFFu &&
+              (((uint32_t(x[1]&15u)<<12)|(uint32_t(x[2])<<4)|(x[3]>>4))==id(station_key));
+            ESP_LOGD("EM3390","RF RAW REJECT v1.0.0 boot=%lu t=%lu reason=%s len=%u captured=%u RSSI=%.1f offset_hz=%.0f locked_hint=%u HEX=%s",
+              (unsigned long)id(boot_number),(unsigned long)now,reason_names[unsigned(reason)],
+              unsigned(x.size()),n,rssi,float(freq_offset),unsigned(hint),raw_hex);
+          };
+          // END RF RAW DIAGNOSTICS
+          if (x.size() != 33 || x[0] != 0xAA || (x[1] & 0xF0) || rssi < -85.0f) {
+            ++id(rejected_count);
+            raw_reject(x.size()!=33?R_LENGTH:(x[0]!=0xAA?R_HEADER:((x[1]&0xF0)?R_CHANNEL:R_WEAK)));
+            return;
+          }
+          ++id(candidate_count);
+          char hex[67]; const char *h="0123456789ABCDEF";
+          for(unsigned j=0;j<33;++j){hex[2*j]=h[x[j]>>4];hex[2*j+1]=h[x[j]&15];}hex[66]=0;
+          const uint8_t filler[] = {4,5,6,7,8,9,0x10,0x11,0x12,0x13,0x14,0x15,0x16};
+          unsigned matched=0, sum=0;
+          for (int i=0;i<13;++i) matched += x[17+i]==filler[i];
+          for (int i=0;i<31;++i) sum += x[i];
+          const bool checksum=(sum&255u)==x[31];
+          if (checksum) ++id(checksum_count);
+          const bool tail=uint8_t(x[30]+1u)==x[32];
+          if (!checksum || !tail || matched!=13) {
+            ++id(rejected_count); ++id(invalid_count);
+            raw_reject(!checksum?R_CHECKSUM:(!tail?R_TAIL:R_FILLER)); return;
+          }
+          auto m=[](uint8_t v)->unsigned {return uint8_t(v-1u);};
+          const unsigned station=(unsigned(x[2])<<4)|(x[3]>>4);
+          const unsigned channel=x[1]&15u;
+          const float temp=(float(((x[4]&15u)<<8)|x[5])-500.0f)*0.1f;
+          const unsigned humidity=x[6];
+          const unsigned wind=(m(x[7])<<8)|m(x[8]);
+          const unsigned dir=((m(x[9])&15u)<<8)|m(x[10]);
+          const unsigned rain=(m(x[11])<<8)|m(x[12]);
+          const unsigned uv=m(x[13])&31u;
+          const unsigned hi=m(x[14]), lo=m(x[15]);
+          const unsigned lux=(((hi&127u)<<8)|lo)*((hi&128u)?10u:1u);
+          const float gust=float(x[16])/1.5f;
+          if (humidity>100 || temp < -60.0f || temp > 75.0f || wind>1500 || dir>360) {
+            ++id(rejected_count); ++id(invalid_count); raw_reject(R_RANGE); return;
+          }
+          const uint32_t key=(uint32_t(channel)<<12)|station;
+          const unsigned flags=x[3]&15u;
+          // Independent discovery, including foreign IDs. Bounded LRU table; no flash writes.
+          struct Seen {
+            bool used=false; uint32_t key=0, packet=0, cycle=0;
+            std::array<uint8_t,33> frame{};
+            // Recovery evidence belongs to a single absence epoch of the selected station.
+            uint32_t generation=0; unsigned streak=0; bool coexisting=false;
+          };
+          static std::array<Seen,12> seen{};
+          Seen *slot=nullptr;
+          for(auto &e:seen) if(e.used && e.key==key) {slot=&e; break;}
+          const bool known=(slot!=nullptr);
+          if(!slot) for(auto &e:seen) if(!e.used) {slot=&e; break;}
+          if(!slot) {
+            slot=&seen[0];
+            for(auto &e:seen) if(uint32_t(now-e.packet)>uint32_t(now-slot->packet)) slot=&e;
+          }
+          if(!known) *slot=Seen{};
+          bool rf_dup=known && uint32_t(now-slot->packet)<500u;
+          if(rf_dup) for(unsigned j=0;j<33;++j) if(slot->frame[j]!=x[j]) {rf_dup=false; break;}
+          const uint32_t interval_ms=known?uint32_t(now-slot->cycle):0u;
+          slot->used=true; slot->key=key; slot->packet=now;
+          for(unsigned j=0;j<33;++j) slot->frame[j]=x[j];
+          if(!rf_dup) {
+            slot->cycle=now;
+            const bool foreign=id(station_key)!=0xFFFFFFFFu && id(station_key)!=key;
+            ESP_LOGD("EM3390","RF DISCOVERY v1.0.0 id=%03X ch=%u t=%lu dt_ms=%lu RSSI=%.1f offset_hz=%.0f flags=%X subtype=%u battery_low=%u pairing=%u temp_c_profile=%.1f H=%u W=%.1f D=%u rain=%.1f UV=%u lux=%u gust=%.1f foreign=%u HEX=%s",station,channel,(unsigned long)now,(unsigned long)interval_ms,rssi,float(freq_offset),flags,flags&3u,(flags>>3)&1u,(flags>>2)&1u,temp,humidity,wind*0.2f,dir,rain*0.2f,uv,lux,gust,unsigned(foreign),hex);
+            char discovery[96];
+            snprintf(discovery,sizeof(discovery),"%03X / CH%u | %s | flags=%X | RSSI=%.1f | offset=%.0f Hz",station,channel,foreign?"other":"selected/auto",flags,rssi,float(freq_offset));
+            id(rf_discovery).publish_state(discovery);
+            ++id(discovery_cycles);
+          }
+          // BEGIN RECOVERY POLICY: also exercised by host-side tests.
+          auto recovery_status=[&](const char *state) {
+            if(id(station_recovery_status).state!=state) id(station_recovery_status).publish_state(state);
+          };
+          if(id(station_key)!=0xFFFFFFFFu && id(station_key)!=key) {
+            const uint32_t absence=uint32_t(now-id(recovery_anchor_ms));
+            const bool same_channel=(key>>12)==(id(station_key)>>12);
+            bool recover=false;
+            if(id(auto_recovery_enabled) && !rf_dup && same_channel && !slot->coexisting && absence>=100000u) {
+              if(slot->generation==id(recovery_generation) && slot->streak && interval_ms>=27000u && interval_ms<=33000u) {
+                if(slot->streak<5u) ++slot->streak;
+              } else slot->streak=1;
+              slot->generation=id(recovery_generation);
+              id(recovery_candidate_seen)=true;
+              id(recovery_last_candidate_ms)=now;
+              unsigned candidates=0;
+              for(const auto &e:seen) {
+                if(e.used && e.key!=id(station_key) && (e.key>>12)==channel && !e.coexisting &&
+                   e.generation==id(recovery_generation) && e.streak && uint32_t(now-e.cycle)<=75000u) ++candidates;
+              }
+              recover=absence>=300000u && slot->streak>=5u && candidates==1u;
+              if(!recover) recovery_status(candidates>1u?"Multiple candidates - scanning":"Confirming new station ID");
+            }
+            if(!recover) { ++id(other_station_count); ++id(rejected_count); raw_reject(R_FOREIGN); return; }
+            const uint32_t old=id(station_key);
+            id(station_key)=key;
+            id(previous_seen)=false;
+            id(weather_live)=false;
+            auto &hist=id(recovery_history);
+            ++hist[0]; hist[1]=old; hist[2]=key; hist[3]=flags;
+            char event[80], selection[8];
+            snprintf(event,sizeof(event),"%03X/%u -> %03X/%u | flags=%X",unsigned(old&0xFFFu),unsigned(old>>12),station,channel,flags);
+            snprintf(selection,sizeof(selection),"%03X/%u",station,channel);
+            id(station_select_input).publish_state(selection);
+            id(station_last_recovery).publish_state(event);
+            id(station_recovery_count).publish_state(hist[0]);
+            ESP_LOGI("EM3390","RF RECOVERY v1.0.0 %s count=%lu absence_ms=%lu",event,(unsigned long)hist[0],(unsigned long)absence);
+          }
+          // END RECOVERY POLICY
+          if(id(station_key)==0xFFFFFFFFu) {
+            id(station_key)=key;
+            char selection[8]; snprintf(selection,sizeof(selection),"%03X/%u",station,channel);
+            id(station_select_input).publish_state(selection);
+            ESP_LOGI("EM3390","RF LOCK id=%03X ch=%u source=auto",station,channel);
+          }
+          ++id(valid_count);
+          // Only exact repeated payloads within one burst are duplicates.
+          bool duplicate=id(previous_seen) && uint32_t(now-id(last_packet_ms))<500;
+          if (duplicate) for (unsigned i=0;i<33;++i) if(x[i]!=id(previous_frame)[i]) {duplicate=false;break;}
+          id(previous_seen)=true; id(last_packet_ms)=now;
+          for (unsigned i=0;i<33;++i) id(previous_frame)[i]=x[i];
+          if (duplicate) { ++id(duplicate_count); return; }
+          ++id(cycle_count);
+          // Seeing the locked station after a different recent ID proves coexistence
+          // during this boot; do not promote those known neighbors on signal loss.
+          for(auto &e:seen) if(e.used && e.key!=key && uint32_t(now-e.cycle)<=90000u) e.coexisting=true;
+          ++id(recovery_generation);
+          id(recovery_anchor_ms)=now;
+          id(recovery_candidate_seen)=false;
+          recovery_status("Receiving");
+          // Preserve full accepted frames while WiFi/API is unavailable.
+          // Archive header: head, count, overwritten; entry: boot, uptime, 9 packed words.
+          if (id(wifi_lost) || !id(api_online)) {
+            auto &a=id(offline_archive);
+            if(a[0]>=64 || a[1]>64) a.fill(0);
+            const unsigned pos=3+11*a[0];
+            a[pos]=id(boot_number); a[pos+1]=now;
+            for(unsigned j=0;j<9;++j) a[pos+2+j]=0;
+            for(unsigned j=0;j<33;++j) a[pos+2+j/4]|=uint32_t(x[j])<<(8*(j%4));
+            a[0]=(a[0]+1)%64;
+            if(a[1]<64) ++a[1]; else ++a[2];
+            id(replay_pending)=true;
+          }
+          char ident[16]; snprintf(ident,sizeof(ident),"%03X / CH%u",station,channel);
+          ESP_LOGD("EM3390","VALID v1.0.0 id=%03X ch=%u t=%lu RSSI=%.1f T=%.1f H=%u W=%.1f D=%u rain=%.1f UV=%u lux=%u gust=%.1f HEX=%s",station,channel,(unsigned long)now,rssi,temp,humidity,wind*0.2f,dir,rain*0.2f,uv,lux,gust,hex);
+          id(last_hex).publish_state(hex);
+          id(station_identity).publish_state(ident);
+          id(valid_model).publish_state("EM3390 fixed Celsius");
+          id(last_rssi).publish_state(rssi);
+          id(last_offset).publish_state(freq_offset);
+          id(valid_temp).publish_state(temp);
+          id(valid_hum).publish_state(humidity);
+          id(valid_wind).publish_state(wind*0.2f);
+          id(valid_dir).publish_state(dir==360?0:dir);
+          id(valid_rain).publish_state(rain*0.2f);
+          // Persistent measured rainfall, excluding initial counters, resets and station changes.
+          auto &rain_sum=id(recorded_rain_state);
+          if(rain_sum[0]==key && rain_sum[1]<=65535u && rain>=rain_sum[1]) {
+            const uint32_t delta=rain-rain_sum[1];
+            // Do not wrap the software total at uint32_t maximum.
+            if(delta<=0xFFFFFFFFu-rain_sum[2]) rain_sum[2]+=delta;
+          }
+          rain_sum[0]=key; rain_sum[1]=rain;
+          id(recorded_rain).publish_state(rain_sum[2]*0.2f);
+          // Rain Event derives only from new tips of the selected live station.
+          const uint16_t rain_tips=uint16_t(rain);
+          if (!id(em_rain_base_valid) || id(em_rain_key)!=key ||
+              uint32_t(now-id(last_publish_ms))>=100000u || rain_tips<id(em_rain_last_tips)) {
+            id(em_rain_base_valid)=true;
+            id(em_rain_key)=key;
+            id(em_rain_event_tips)=0;
+          } else if (rain_tips>id(em_rain_last_tips)) {
+            const unsigned delta=rain_tips-id(em_rain_last_tips);
+            if (!id(em_rain_event_tips) || uint32_t(now-id(em_rain_last_tip_ms))>=600000u)
+              id(em_rain_event_tips)=0;
+            id(em_rain_event_tips)+=delta;
+            id(em_rain_last_tip_ms)=now;
+            ESP_LOGI("EM3390","RAIN TIP +%.1f mm | event %.1f mm",delta*0.2f,id(em_rain_event_tips)*0.2f);
+          }
+          id(em_rain_last_tips)=rain_tips;
+          id(em_rain_event).publish_state(id(em_rain_event_tips)*0.2f);
+          id(em_rain_active).publish_state(id(em_rain_event_tips)>0);
+          id(valid_uv).publish_state(uv);
+          id(valid_lux).publish_state(lux);
+          id(valid_gust).publish_state(gust);
+          id(valid_battery).publish_state((x[3]&8)!=0);
+          // BEGIN POWER ESTIMATE: flags 1 and 8 are observed profiles, not proven supply selectors.
+          const char *power=flags==1u?"AA batteries likely":flags==8u?"Solar / reserve power suspected":(flags&8u)?"Unknown - battery low":"Unknown - battery not low";
+          // END POWER ESTIMATE
+          if(id(station_power_estimate).state!=power) {
+            id(station_power_estimate).publish_state(power);
+            ESP_LOGI("EM3390","POWER ESTIMATE flags=%X battery_low=%u mode=%s",flags,(flags>>3)&1u,power);
+          }
+          id(rf_flags).publish_state(flags);
+          id(rf_subtype).publish_state(flags&3u);
+          id(rf_pairing).publish_state((flags&4u)!=0);
+          id(rf_interval).publish_state(id(weather_live)?float(uint32_t(now-id(last_publish_ms)))/1000.0f:NAN);
+          id(last_publish_ms)=now;
+          id(weather_live)=true;
+          id(weather_fresh).publish_state(true);
+
+globals:
+  - id: auto_recovery_enabled
+    type: bool
+    restore_value: true
+    initial_value: 'false'
+  # Selected key, last raw tips and accumulated tips, checkpointed together.
+  - id: recorded_rain_state
+    type: 'std::array<uint32_t, 3>'
+    restore_value: true
+    initial_value: 'std::array<uint32_t, 3>{0xFFFFFFFFu,0,0}'
+  - id: em_rain_base_valid
+    type: bool
+    restore_value: false
+    initial_value: 'false'
+  - id: em_rain_key
+    type: uint32_t
+    restore_value: false
+    initial_value: '0'
+  - id: em_rain_last_tips
+    type: uint16_t
+    restore_value: false
+    initial_value: '0'
+  - id: em_rain_event_tips
+    type: uint32_t
+    restore_value: false
+    initial_value: '0'
+  - id: em_rain_last_tip_ms
+    type: uint32_t
+    restore_value: false
+    initial_value: '0'
+  # Volatile diagnostics; no extra flash writes or saved identity changes.
+  - id: raw_reject_counts
+    type: 'std::array<uint32_t, 9>'
+    restore_value: false
+    initial_value: 'std::array<uint32_t, 9>{}'
+  - id: raw_logged_count
+    type: 'uint32_t'
+    restore_value: false
+    initial_value: '0'
+  - id: raw_suppressed_count
+    type: 'uint32_t'
+    restore_value: false
+    initial_value: '0'
+  - id: rx_count
+    type: 'uint32_t'
+    restore_value: false
+    initial_value: '0'
+  - id: rejected_count
+    type: 'uint32_t'
+    restore_value: false
+    initial_value: '0'
+  - id: candidate_count
+    type: 'uint32_t'
+    restore_value: false
+    initial_value: '0'
+  - id: checksum_count
+    type: 'uint32_t'
+    restore_value: false
+    initial_value: '0'
+  - id: invalid_count
+    type: 'uint32_t'
+    restore_value: false
+    initial_value: '0'
+  - id: valid_count
+    type: 'uint32_t'
+    restore_value: false
+    initial_value: '0'
+  - id: duplicate_count
+    type: 'uint32_t'
+    restore_value: false
+    initial_value: '0'
+  - id: cycle_count
+    type: 'uint32_t'
+    restore_value: false
+    initial_value: '0'
+  - id: other_station_count
+    type: 'uint32_t'
+    restore_value: false
+    initial_value: '0'
+  - id: wifi_disconnects
+    type: 'uint32_t'
+    restore_value: false
+    initial_value: '0'
+  - id: wifi_lost_ms
+    type: 'uint32_t'
+    restore_value: false
+    initial_value: '0'
+  - id: last_packet_ms
+    type: 'uint32_t'
+    restore_value: false
+    initial_value: '0'
+  - id: last_publish_ms
+    type: 'uint32_t'
+    restore_value: false
+    initial_value: '0'
+  - id: station_key
+    type: 'uint32_t'
+    restore_value: true
+    initial_value: '0xFFFFFFFFu'
+  - id: recovery_anchor_ms
+    type: 'uint32_t'
+    restore_value: false
+    initial_value: '0'
+  - id: recovery_generation
+    type: 'uint32_t'
+    restore_value: false
+    initial_value: '1'
+  - id: recovery_candidate_seen
+    type: 'bool'
+    restore_value: false
+    initial_value: 'false'
+  - id: recovery_last_candidate_ms
+    type: 'uint32_t'
+    restore_value: false
+    initial_value: '0'
+  - id: recovery_history
+    type: 'std::array<uint32_t, 4>'
+    restore_value: true
+    initial_value: 'std::array<uint32_t, 4>{0,0xFFFFFFFFu,0xFFFFFFFFu,0}'
+  - id: discovery_cycles
+    type: 'uint32_t'
+    restore_value: false
+    initial_value: '0'
+  - id: replay_index
+    type: 'uint32_t'
+    restore_value: false
+    initial_value: '0'
+  - id: replay_remaining
+    type: 'uint32_t'
+    restore_value: false
+    initial_value: '0'
+  - id: api_online_since
+    type: 'uint32_t'
+    restore_value: false
+    initial_value: '0'
+  - id: wifi_lost
+    type: 'bool'
+    restore_value: false
+    initial_value: 'false'
+  - id: api_online
+    type: 'bool'
+    restore_value: false
+    initial_value: 'false'
+  - id: previous_seen
+    type: 'bool'
+    restore_value: false
+    initial_value: 'false'
+  - id: weather_live
+    type: 'bool'
+    restore_value: false
+    initial_value: 'false'
+  - id: replay_pending
+    type: 'bool'
+    restore_value: false
+    initial_value: 'false'
+  - id: replay_active
+    type: 'bool'
+    restore_value: false
+    initial_value: 'false'
+  - id: boot_number
+    type: 'uint32_t'
+    restore_value: true
+    initial_value: '0'
+  - id: offline_archive
+    type: 'std::array<uint32_t, 707>'
+    restore_value: true
+    initial_value: 'std::array<uint32_t, 707>{}'
+  - id: previous_frame
+    type: 'std::array<uint8_t, 33>'
+    restore_value: false
+    initial_value: 'std::array<uint8_t, 33>{}'
+
+debug:
+  update_interval: 30s
+
+text_sensor:
+  - platform: template
+    id: station_power_estimate
+    name: "Station power source estimate"
+    icon: mdi:solar-power
+    update_interval: never
+  - platform: template
+    id: station_recovery_status
+    name: "Station recovery status"
+    entity_category: diagnostic
+    update_interval: never
+  - platform: template
+    id: station_last_recovery
+    name: "Last automatic station recovery"
+    entity_category: diagnostic
+    update_interval: never
+  - platform: wifi_info
+    bssid:
+      name: "WiFi BSSID"
+      entity_category: diagnostic
+      disabled_by_default: true
+  - platform: debug
+    reset_reason:
+      name: "Reset reason"
+      entity_category: diagnostic
+      disabled_by_default: true
+  - platform: template
+    id: last_hex
+    name: "Last RX HEX"
+    update_interval: never
+    entity_category: diagnostic
+    disabled_by_default: true
+  - platform: template
+    id: station_identity
+    name: "Station ID and channel"
+    update_interval: never
+    entity_category: diagnostic
+  - platform: template
+    id: rf_discovery
+    name: "RF discovery last station"
+    update_interval: never
+    entity_category: diagnostic
+    disabled_by_default: true
+  - platform: template
+    id: valid_model
+    name: "Validated protocol layout"
+    update_interval: never
+    entity_category: diagnostic
+    disabled_by_default: true
+
+sensor:
+  - platform: template
+    id: em_rain_event
+    name: "Rain Event"
+    unit_of_measurement: "mm"
+    icon: mdi:weather-pouring
+    accuracy_decimals: 1
+    state_class: measurement
+    update_interval: never
+  - platform: template
+    id: station_recovery_count
+    name: "Automatic station recoveries"
+    entity_category: diagnostic
+    accuracy_decimals: 0
+    update_interval: never
+  - platform: debug
+    free:
+      name: "Heap free"
+      entity_category: diagnostic
+      disabled_by_default: true
+    block:
+      name: "Heap max block"
+      entity_category: diagnostic
+      disabled_by_default: true
+  - platform: wifi_signal
+    name: "WiFi RSSI"
+    update_interval: 30s
+    entity_category: diagnostic
+    disabled_by_default: true
+  - platform: uptime
+    name: "Uptime"
+    update_interval: 30s
+    entity_category: diagnostic
+    disabled_by_default: true
+  - platform: template
+    id: valid_temp
+    name: "Temperature"
+    update_interval: never
+    accuracy_decimals: 1
+    unit_of_measurement: "°C"
+    device_class: temperature
+    state_class: measurement
+  - platform: template
+    id: valid_hum
+    name: "Humidity"
+    update_interval: never
+    accuracy_decimals: 0
+    unit_of_measurement: "%"
+    device_class: humidity
+    state_class: measurement
+  - platform: template
+    id: valid_wind
+    name: "Wind Speed"
+    update_interval: never
+    accuracy_decimals: 1
+    unit_of_measurement: "km/h"
+    device_class: wind_speed
+    state_class: measurement
+  - platform: template
+    id: valid_dir
+    name: "Wind Direction"
+    update_interval: never
+    accuracy_decimals: 0
+    unit_of_measurement: "°"
+    state_class: measurement
+  - platform: template
+    id: valid_rain
+    name: "Total Rain"
+    update_interval: never
+    accuracy_decimals: 1
+    unit_of_measurement: "mm"
+    device_class: precipitation
+    # Raw station counter: a different station may start at any value.
+    # Use Recorded rainfall for Home Assistant long-term statistics.
+  - platform: template
+    id: recorded_rain
+    name: "Recorded rainfall"
+    unit_of_measurement: "mm"
+    device_class: precipitation
+    state_class: total_increasing
+    accuracy_decimals: 1
+    update_interval: never
+  - platform: template
+    id: valid_uv
+    name: "UV Index"
+    update_interval: never
+    accuracy_decimals: 0
+    state_class: measurement
+  - platform: template
+    id: valid_lux
+    name: "Illuminance"
+    update_interval: never
+    accuracy_decimals: 0
+    unit_of_measurement: "lx"
+    device_class: illuminance
+    state_class: measurement
+  - platform: template
+    id: valid_gust
+    name: "Wind Gust"
+    update_interval: never
+    accuracy_decimals: 1
+    unit_of_measurement: "km/h"
+    device_class: wind_speed
+    state_class: measurement
+  - platform: template
+    id: last_rssi
+    name: "Last RX RSSI"
+    update_interval: never
+    accuracy_decimals: 1
+    unit_of_measurement: "dBm"
+    device_class: signal_strength
+    state_class: measurement
+    entity_category: diagnostic
+    disabled_by_default: true
+  - platform: template
+    id: last_offset
+    name: "Last RX frequency offset"
+    update_interval: never
+    accuracy_decimals: 0
+    unit_of_measurement: "Hz"
+    entity_category: diagnostic
+    disabled_by_default: true
+  - platform: template
+    id: rf_flags
+    name: "RF flags raw"
+    update_interval: never
+    accuracy_decimals: 0
+    entity_category: diagnostic
+    disabled_by_default: true
+  - platform: template
+    id: rf_subtype
+    name: "RF subtype bits"
+    update_interval: never
+    accuracy_decimals: 0
+    entity_category: diagnostic
+    disabled_by_default: true
+  - platform: template
+    id: rf_interval
+    name: "RF transmission interval"
+    update_interval: never
+    unit_of_measurement: "s"
+    accuracy_decimals: 3
+    entity_category: diagnostic
+    disabled_by_default: true
+  - platform: template
+    name: "RF discovery cycles"
+    update_interval: 30s
+    accuracy_decimals: 0
+    entity_category: diagnostic
+    disabled_by_default: true
+    lambda: return id(discovery_cycles);
+  - platform: template
+    name: "RX frames"
+    entity_category: diagnostic
+    disabled_by_default: true
+    accuracy_decimals: 0
+    update_interval: 30s
+    lambda: return id(rx_count);
+  - platform: template
+    name: "RF raw samples logged"
+    entity_category: diagnostic
+    disabled_by_default: true
+    accuracy_decimals: 0
+    update_interval: 30s
+    lambda: return id(raw_logged_count);
+  - platform: template
+    name: "RF raw samples suppressed"
+    entity_category: diagnostic
+    disabled_by_default: true
+    accuracy_decimals: 0
+    update_interval: 30s
+    lambda: return id(raw_suppressed_count);
+  - platform: template
+    name: "Rejected frames"
+    entity_category: diagnostic
+    disabled_by_default: true
+    accuracy_decimals: 0
+    update_interval: 30s
+    lambda: return id(rejected_count);
+  - platform: template
+    name: "EM3390 candidate frames"
+    entity_category: diagnostic
+    disabled_by_default: true
+    accuracy_decimals: 0
+    update_interval: 30s
+    lambda: return id(candidate_count);
+  - platform: template
+    name: "Emax candidates"
+    entity_category: diagnostic
+    disabled_by_default: true
+    accuracy_decimals: 0
+    update_interval: 30s
+    lambda: return id(checksum_count);
+  - platform: template
+    name: "Validated frames"
+    entity_category: diagnostic
+    disabled_by_default: true
+    accuracy_decimals: 0
+    update_interval: 30s
+    lambda: return id(valid_count);
+  - platform: template
+    name: "Invalid EM3390 frames"
+    entity_category: diagnostic
+    disabled_by_default: true
+    accuracy_decimals: 0
+    update_interval: 30s
+    lambda: return id(invalid_count);
+  - platform: template
+    name: "Duplicate frames"
+    entity_category: diagnostic
+    disabled_by_default: true
+    accuracy_decimals: 0
+    update_interval: 30s
+    lambda: return id(duplicate_count);
+  - platform: template
+    name: "Valid transmission cycles"
+    entity_category: diagnostic
+    disabled_by_default: true
+    accuracy_decimals: 0
+    update_interval: 30s
+    lambda: return id(cycle_count);
+  - platform: template
+    name: "Other station frames"
+    entity_category: diagnostic
+    disabled_by_default: true
+    accuracy_decimals: 0
+    update_interval: 30s
+    lambda: return id(other_station_count);
+  - platform: template
+    name: "WiFi disconnects"
+    entity_category: diagnostic
+    disabled_by_default: true
+    accuracy_decimals: 0
+    update_interval: 30s
+    lambda: return id(wifi_disconnects);
+  - platform: template
+    name: "Boot number"
+    entity_category: diagnostic
+    disabled_by_default: true
+    accuracy_decimals: 0
+    update_interval: 30s
+    lambda: return id(boot_number);
+  - platform: template
+    name: "Offline archive frames"
+    entity_category: diagnostic
+    disabled_by_default: true
+    accuracy_decimals: 0
+    update_interval: 30s
+    lambda: return id(offline_archive)[1];
+  - platform: template
+    name: "Offline archive overwritten"
+    entity_category: diagnostic
+    disabled_by_default: true
+    accuracy_decimals: 0
+    update_interval: 30s
+    lambda: return id(offline_archive)[2];
+
+binary_sensor:
+  - platform: template
+    id: em_rain_active
+    name: "Rain Detected"
+    icon: mdi:weather-rainy
+  - platform: template
+    id: rf_pairing
+    name: "RF pairing bit"
+    entity_category: diagnostic
+    disabled_by_default: true
+  - platform: template
+    id: valid_battery
+    name: "Battery Low"
+    device_class: battery
+    entity_category: diagnostic
+  - platform: template
+    id: weather_fresh
+    name: "Weather Data Fresh"
+    entity_category: diagnostic
+
+switch:
+  - platform: template
+    id: auto_recovery_control
+    name: "Automatic station recovery"
+    entity_category: config
+    restore_mode: DISABLED
+    lambda: return id(auto_recovery_enabled);
+    turn_on_action:
+      - lambda: |-
+          id(auto_recovery_enabled)=true;
+          ++id(recovery_generation);
+          id(recovery_anchor_ms)=millis();
+          id(recovery_candidate_seen)=false;
+    turn_off_action:
+      - lambda: |-
+          id(auto_recovery_enabled)=false;
+          ++id(recovery_generation);
+          id(recovery_candidate_seen)=false;
+  - platform: template
+    name: "Detailed RF logs"
+    entity_category: config
+    optimistic: true
+    restore_mode: ALWAYS_OFF
+    turn_on_action:
+      - logger.set_level: DEBUG
+    turn_off_action:
+      - logger.set_level: INFO
+
+button:
+  - platform: restart
+    name: "Restart receiver"
+    entity_category: diagnostic
+  - platform: template
+    name: "Show offline RF archive"
+    entity_category: diagnostic
+    on_press:
+      - lambda: |-
+          id(replay_pending)=true;
+          id(replay_active)=false;
+  - platform: template
+    name: "Unlock station ID"
+    entity_category: diagnostic
+    on_press:
+      - lambda: |-
+          id(station_key)=0xFFFFFFFFu;
+          id(auto_recovery_control).turn_off();
+          id(recorded_rain_state)[0]=0xFFFFFFFFu;
+          ++id(recovery_generation); id(recovery_anchor_ms)=millis(); id(recovery_candidate_seen)=false;
+          id(station_power_estimate).publish_state("Unknown - waiting for signal");
+          id(station_recovery_status).publish_state("Waiting for station");
+          ESP_LOGI("EM3390","RF LOCK cleared; next valid transmitter will be selected");
+          id(previous_seen)=false;
+          id(weather_live)=false;
+          id(weather_fresh).publish_state(false);
+          id(valid_model).publish_state("WAITING FOR STATION");
+          id(valid_temp).publish_state(NAN); id(valid_hum).publish_state(NAN);
+          id(valid_wind).publish_state(NAN); id(valid_dir).publish_state(NAN);
+          id(valid_rain).publish_state(NAN); id(valid_uv).publish_state(NAN);
+          id(valid_battery).invalidate_state(); id(rf_pairing).invalidate_state();
+          id(em_rain_base_valid)=false; id(em_rain_event_tips)=0;
+          id(em_rain_event).publish_state(NAN); id(em_rain_active).invalidate_state();
+          id(valid_lux).publish_state(NAN); id(valid_gust).publish_state(NAN);
+          id(station_identity).publish_state("Unlocked");
+          id(station_select_input).publish_state("");
+          id(rf_interval).publish_state(NAN);
+          id(rf_flags).publish_state(NAN); id(rf_subtype).publish_state(NAN);
+
+# Explicit selection: three hexadecimal ID digits, slash, decimal channel (e.g. 174/10).
+# Manual selection disables automatic station recovery until explicitly re-enabled.
+text:
+  - platform: template
+    id: station_select_input
+    name: "Select station ID and channel"
+    entity_category: config
+    mode: text
+    # Empty state represents unlocked; set_action still requires a valid ID/channel.
+    min_length: 0
+    max_length: 6
+    optimistic: false
+    update_interval: never
+    set_action:
+      - lambda: |-
+          if((x.size()!=5 && x.size()!=6) || x[3]!='/') return;
+          unsigned st=0, ch=0;
+          for(unsigned i=0;i<3;++i) {
+            char c=x[i]; unsigned n;
+            if(c>='0' && c<='9') n=c-'0';
+            else if(c>='A' && c<='F') n=c-'A'+10;
+            else if(c>='a' && c<='f') n=c-'a'+10;
+            else return;
+            st=(st<<4)|n;
+          }
+          for(unsigned i=4;i<x.size();++i) {
+            if(x[i]<'0' || x[i]>'9') return;
+            ch=ch*10u+unsigned(x[i]-'0');
+          }
+          if(ch>15u) return;
+          const uint32_t key=(uint32_t(ch)<<12)|st;
+          id(auto_recovery_control).turn_off();
+          if(id(station_key)!=key) {
+            id(recorded_rain_state)[0]=0xFFFFFFFFu;
+            id(station_key)=key;
+            ++id(recovery_generation); id(recovery_anchor_ms)=millis(); id(recovery_candidate_seen)=false;
+            id(station_power_estimate).publish_state("Unknown - waiting for signal");
+            id(station_recovery_status).publish_state("Waiting for station");
+            id(previous_seen)=false;
+            id(weather_live)=false;
+            id(weather_fresh).publish_state(false);
+            id(valid_model).publish_state("WAITING FOR LOCKED STATION");
+            id(valid_temp).publish_state(NAN); id(valid_hum).publish_state(NAN);
+            id(valid_wind).publish_state(NAN); id(valid_dir).publish_state(NAN);
+            id(valid_rain).publish_state(NAN); id(valid_uv).publish_state(NAN);
+            id(valid_battery).invalidate_state(); id(rf_pairing).invalidate_state();
+            id(em_rain_base_valid)=false; id(em_rain_event_tips)=0;
+            id(em_rain_event).publish_state(NAN); id(em_rain_active).invalidate_state();
+            id(valid_lux).publish_state(NAN); id(valid_gust).publish_state(NAN);
+            id(rf_interval).publish_state(NAN);
+            id(rf_flags).publish_state(NAN); id(rf_subtype).publish_state(NAN);
+          }
+          char ident[16], selection[8];
+          snprintf(ident,sizeof(ident),"%03X / CH%u",st,ch);
+          snprintf(selection,sizeof(selection),"%03X/%u",st,ch);
+          id(station_identity).publish_state(ident);
+          id(station_select_input).publish_state(selection);
+          ESP_LOGI("EM3390","RF LOCK id=%03X ch=%u source=manual",st,ch);
+
+interval:
+  - interval: 1s
+    then:
+      - if:
+          condition:
+            and:
+              - wifi.connected:
+              - api.connected:
+          then:
+            - lambda: |-
+                if (!id(api_online)) {
+                  id(api_online)=true;
+                  id(api_online_since)=millis();
+                  id(replay_pending)=id(offline_archive)[1]>0;
+                  id(replay_active)=false;
+                }
+          else:
+            - lambda: |-
+                id(api_online)=false;
+                if(id(replay_active)) id(replay_pending)=true;
+                id(replay_active)=false;
+  - interval: 500ms
+    then:
+      - lambda: |-
+          if(!id(api_online) || uint32_t(millis()-id(api_online_since))<3000) return;
+          auto &a=id(offline_archive);
+          if(a[0]>=64 || a[1]>64) return;
+          if(id(replay_pending)) {
+            id(replay_pending)=false;
+            id(replay_remaining)=a[1];
+            id(replay_index)=(a[0]+64-a[1])%64;
+            id(replay_active)=a[1]>0;
+            ESP_LOGI("EM3390","ARCHIVE BEGIN count=%lu overwritten=%lu",(unsigned long)a[1],(unsigned long)a[2]);
+          }
+          if(!id(replay_active)) return;
+          const unsigned pos=3+11*id(replay_index);
+          char hex[67]; const char *h="0123456789ABCDEF";
+          for(unsigned j=0;j<33;++j){unsigned v=(a[pos+2+j/4]>>(8*(j%4)))&255u; hex[2*j]=h[v>>4];hex[2*j+1]=h[v&15];}hex[66]=0;
+          ESP_LOGI("EM3390","ARCHIVE FRAME boot=%lu uptime_ms=%lu HEX=%s",(unsigned long)a[pos],(unsigned long)a[pos+1],hex);
+          id(replay_index)=(id(replay_index)+1)%64;
+          if(--id(replay_remaining)==0) {id(replay_active)=false; ESP_LOGI("EM3390","ARCHIVE END");}
+  - interval: 60s
+    then:
+      - lambda: |-
+          const auto &raw=id(raw_reject_counts);
+          ESP_LOGD("EM3390","RF RAW SUMMARY v1.0.0 boot=%lu uptime=%lu length=%lu header=%lu channel=%lu weak=%lu checksum=%lu tail=%lu filler=%lu range=%lu foreign=%lu logged=%lu suppressed=%lu",
+            (unsigned long)id(boot_number),(unsigned long)(millis()/1000),
+            (unsigned long)raw[0],(unsigned long)raw[1],(unsigned long)raw[2],(unsigned long)raw[3],
+            (unsigned long)raw[4],(unsigned long)raw[5],(unsigned long)raw[6],(unsigned long)raw[7],
+            (unsigned long)raw[8],(unsigned long)id(raw_logged_count),(unsigned long)id(raw_suppressed_count));
+          ESP_LOGI("EM3390","HEARTBEAT v1.0.0 boot=%lu uptime=%lu RX=%lu candidates=%lu checksum=%lu validated=%lu cycles=%lu duplicates=%lu rejected=%lu wifi_disconnects=%lu archive=%lu",(unsigned long)id(boot_number),(unsigned long)(millis()/1000),(unsigned long)id(rx_count),(unsigned long)id(candidate_count),(unsigned long)id(checksum_count),(unsigned long)id(valid_count),(unsigned long)id(cycle_count),(unsigned long)id(duplicate_count),(unsigned long)id(rejected_count),(unsigned long)id(wifi_disconnects),(unsigned long)id(offline_archive)[1]);
+  - interval: 5s
+    then:
+      - lambda: |-
+          if(id(weather_live) && uint32_t(millis()-id(last_publish_ms))>=100000) {
+            id(weather_live)=false;
+            id(weather_fresh).publish_state(false);
+            id(valid_model).publish_state("STALE");
+            id(station_power_estimate).publish_state("Unknown - no RF signal");
+            id(station_recovery_status).publish_state("Searching for station");
+            id(rf_interval).publish_state(NAN);
+            id(valid_temp).publish_state(NAN); id(valid_hum).publish_state(NAN);
+            id(valid_wind).publish_state(NAN); id(valid_dir).publish_state(NAN);
+            id(valid_rain).publish_state(NAN); id(valid_uv).publish_state(NAN);
+            id(valid_battery).invalidate_state(); id(rf_pairing).invalidate_state();
+            id(em_rain_base_valid)=false; id(em_rain_event_tips)=0;
+            id(em_rain_event).publish_state(NAN); id(em_rain_active).invalidate_state();
+            id(valid_lux).publish_state(NAN); id(valid_gust).publish_state(NAN);
+          }
+          if (id(em_rain_base_valid) && id(em_rain_event_tips) &&
+              uint32_t(millis()-id(em_rain_last_tip_ms))>=600000u) {
+            id(em_rain_event_tips)=0;
+            id(em_rain_event).publish_state(0.0f);
+            id(em_rain_active).publish_state(false);
+          }
+          if(!id(weather_live) && uint32_t(millis()-id(recovery_anchor_ms))>=100000u &&
+             (!id(recovery_candidate_seen) || uint32_t(millis()-id(recovery_last_candidate_ms))>75000u)) {
+            if(id(station_power_estimate).state!="Unknown - no RF signal") id(station_power_estimate).publish_state("Unknown - no RF signal");
+            if(id(station_recovery_status).state!="Searching for station") id(station_recovery_status).publish_state("Searching for station");
+          }

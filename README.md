@@ -35,3 +35,7 @@ Official docs: https://esphome.io/components/improv_serial/ · https://esphome.i
 Protocol reference: https://github.com/merbanan/rtl_433/blob/master/src/devices/emax.c (upstream rtl_433 decoder, GPL-2.0-or-later). This independent receiver is not affiliated with the weather station manufacturer or ESPHome.
 
 Rain detection is based on new mechanical counter tips, not a first-drop detector. The raw cumulative counter and recorded rainfall are separate sensors. Calibration of wind, rain, UV and illumination should be checked against the physical station.
+
+## Additional receiver boards (candidates)
+
+The `variants/` directory contains board-specific factory configurations for ESP32-C3 SuperMini (4 MB), XIAO ESP32-S3 (8 MB, without Sense add-on), ESP32-S3-DevKitC-1 N8 (8 MB, UART connector) and XIAO ESP32-C6 (4 MB). See the wiring in each configuration; use a 3.3 V CC1101 module. The separate GitHub Actions matrix builds each candidate without embedded credentials. All new boards require physical USB, Wi-Fi, encrypted API and RF acceptance before the blog enables that board. The tested classic ESP32 build remains unchanged.
