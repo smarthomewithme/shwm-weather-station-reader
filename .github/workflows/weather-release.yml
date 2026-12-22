@@ -1,0 +1,105 @@
+name: Weather Reader - publish verified GitHub build candidates
+on:
+  push:
+    branches: [main]
+    paths: ['RELEASE_VERSION']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: weather-release
+  cancel-in-progress: false
+jobs:
+  prepare:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: version
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="$(cat RELEASE_VERSION)"
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+  compile:
+    needs: prepare
+    strategy:
+      fail-fast: false
+      matrix:
+        board: [esp32dev, esp32c3-supermini, xiao-esp32s3, esp32s3-devkitc-1-n8, xiao-esp32c6]
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build exact board with release version
+        shell: bash
+        env:
+          BOARD: ${{ matrix.board }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euxo pipefail
+          mkdir -p build-output
+          if [[ "$BOARD" == esp32dev ]]; then
+            yaml="SHWM-Weather-Station-Reader-1.0.0-factory.yaml"
+          else
+            yaml="variants/$BOARD.yaml"
+          fi
+          python3 tools/prepare_release_yaml.py "$yaml" "$BOARD" "$VERSION"
+          image=ghcr.io/esphome/esphome:2026.12.2
+          docker pull "$image"
+          docker image inspect --format '{{json .RepoDigests}}' "$image" > build-output/docker-image.txt
+          docker run --rm -v "$PWD:/config" "$image" config "$yaml" 2>&1 | tee build-output/validation.log
+          docker run --rm -v "$PWD:/config" "$image" compile "$yaml" 2>&1 | tee build-output/build.log
+          python3 tools/package_release.py --board "$BOARD" --version "$VERSION"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.board }}
+          path: build-output/
+          if-no-files-found: error
+  release:
+    needs: [prepare, compile]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          path: candidates
+      - name: Verify all five release packages
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          COMMIT: ${{ github.sha }}
+        run: |
+          python3 - <<'PY'
+          import hashlib, json, os, pathlib
+          boards=['esp32dev','esp32c3-supermini','xiao-esp32s3','esp32s3-devkitc-1-n8','xiao-esp32c6']
+          sha=lambda b:hashlib.sha256(b).hexdigest()
+          for board in boards:
+              d=pathlib.Path('candidates/release-'+board)
+              r=json.loads((d/'shwm-release.json').read_text())
+              assert r['board']==board and r['version']==os.environ['VERSION'] and r['commit']==os.environ['COMMIT']
+              assert r['project']=='weather-station-reader' and r['repository']==os.environ['GITHUB_REPOSITORY']
+              b=(d/r['bundle']['name']).read_bytes()
+              assert len(b)==r['bundle']['bytes'] and sha(b)==r['bundle']['sha256']
+          PY
+      - name: Create immutable board releases (not public-install approvals)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          COMMIT: ${{ github.sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          for board in esp32dev esp32c3-supermini xiao-esp32s3 esp32s3-devkitc-1-n8 xiao-esp32c6; do
+            tag="firmware/weather-station-reader/reader/$board/v$VERSION"
+            dir="candidates/release-$board"
+            if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+              echo "::error::Release $tag already exists; choose a fresh RELEASE_VERSION. No files replaced."
+              exit 1
+            fi
+            gh release create "$tag" --repo "$GITHUB_REPOSITORY" --target "$COMMIT" --prerelease --title "Weather Reader $VERSION - $board" --notes "Compiled candidate for $board. Physical acceptance pending. Website installer remains gated." "$dir/shwm-release.json" "$dir/shwm-firmware-weather-station-reader-bundle.json"
+          done
