@@ -56,6 +56,7 @@ esphome:
               id(station_select_input).publish_state("");
               id(valid_model).publish_state("WAITING FOR STATION");
             }
+            ESP_LOGI("SHWM", "SHWM BOARD xiao-esp32c6");
             ESP_LOGI("EM3390", "BOOT v1.0.0 boot=%lu saved=%lu overwritten=%lu", (unsigned long)id(boot_number), (unsigned long)a[1], (unsigned long)a[2]);
 
 esp32:

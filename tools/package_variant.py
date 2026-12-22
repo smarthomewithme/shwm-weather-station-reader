@@ -54,7 +54,7 @@ def main():
     if any(v!=255 for v in raw[end:]): raise ValueError("Unexpected trailing data")
     b=raw[:end];app=b[65536:]
     marker=("shwm."+a.project.replace("-","_")).encode()
-    if marker not in app or b"SHWM2 TRACE " in app: raise ValueError("Wrong firmware application")
+    if marker not in app or ("SHWM BOARD "+a.board).encode()+b"\0" not in app or b"SHWM2 TRACE " in app: raise ValueError("Wrong firmware application")
     flash={"mb":mb,"mode":"dio","frequency_mhz":40,"offsets":{"factory":0,"bootloader":0,"partitions":32768,"ota_data":36864,"application":65536}}
     r={"schema":1,"project":a.project,"role":"reader","board":a.board,"version":a.version,"chip":chip,"flash":flash,"repository":a.repository,"commit":commit,
         "esphome":version[1],"framework":"ESP-IDF "+fw[1],"toolchain":tc[1]+" "+tc[2],
