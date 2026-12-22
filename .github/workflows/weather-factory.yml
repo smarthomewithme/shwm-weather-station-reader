@@ -1,0 +1,34 @@
+name: Weather Station Reader factory candidate
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/weather-factory.yml'
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate and compile pinned ESPHome image
+        shell: bash
+        run: |
+          set -euxo pipefail
+          mkdir -p build-output
+          image=ghcr.io/esphome/esphome:2026.12.2
+          docker pull "$image"
+          docker image inspect --format '{{json .RepoDigests}}' "$image" | tee build-output/docker-image.txt
+          yaml=SHWM-Weather-Station-Reader-1.0.0-factory.yaml
+          docker run --rm -v "$PWD:/config" "$image" config "$yaml" 2>&1 | tee build-output/validation.log
+          docker run --rm -v "$PWD:/config" "$image" compile "$yaml" 2>&1 | tee build-output/build.log
+      - name: Verify and package actual factory image
+        run: python3 tools/build_receipt.py
+      - name: Retain diagnostic logs and private-test candidate
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: shwm-weather-factory-candidate
+          path: build-output/
+          if-no-files-found: warn
