@@ -1,11 +1,6 @@
 name: Weather Station Reader board matrix
 on:
   workflow_dispatch:
-  push:
-    paths:
-      - 'variants/**'
-      - 'tools/package_variant.py'
-      - '.github/workflows/weather-variants.yml'
 permissions:
   contents: read
 jobs:
@@ -29,12 +24,13 @@ jobs:
           docker pull "$image"
           docker image inspect --format '{{json .RepoDigests}}' "$image" > build-output/docker-image.txt
           yaml="variants/$BOARD.yaml"
+          python3 tools/prepare_release_yaml.py "$yaml" "$BOARD" "$(cat RELEASE_VERSION)"
           docker run --rm -v "$PWD:/config" "$image" config "$yaml" 2>&1 | tee build-output/validation.log
           docker run --rm -v "$PWD:/config" "$image" compile "$yaml" 2>&1 | tee build-output/build.log
       - name: Package actual selected board firmware
         env:
           BOARD: ${{ matrix.board }}
-        run: python3 tools/package_variant.py --board "$BOARD"
+        run: python3 tools/package_release.py --board "$BOARD" --version "$(cat RELEASE_VERSION)"
       - name: Retain board candidate and diagnostic log
         if: always()
         uses: actions/upload-artifact@v4

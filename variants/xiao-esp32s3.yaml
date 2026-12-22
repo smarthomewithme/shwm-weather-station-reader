@@ -1,7 +1,7 @@
-# SHWM Weather Station Reader v1.0.0 - EM3390-TX VER1.5, xiao-esp32s3 + CC1101.
+# SHWM Weather Station Reader v1.0.2 - EM3390-TX VER1.5, xiao-esp32s3 + CC1101.
 # First public source version. Based on the field-tested v0.4.5 RC RF profile.
 # Full firmware compilation and hardware acceptance of this revision are pending.
-# USB factory candidate. No Wi-Fi credentials, static API key or OTA.
+# Managed factory firmware. No embedded Wi-Fi credentials or static API key.
 # No RF scanning or transmission; fixed 433.92 MHz, 33-byte receive profile.
 # Protocol reference: https://github.com/merbanan/rtl_433/blob/master/src/devices/emax.c
 # Calibration of wind, gust, rainfall, UV and light remains provisional.
@@ -15,7 +15,7 @@ esphome:
   friendly_name: SHWM Weather Station Reader
   project:
     name: shwm.weather_station_reader
-    version: "1.0.0"
+    version: "1.0.2"
   compile_process_limit: 1
   environment_variables:
     ESPHOME_PCH_ENABLE: "0"
@@ -53,7 +53,8 @@ esphome:
             id(valid_model).publish_state("WAITING FOR STATION");
           }
           ESP_LOGI("SHWM", "SHWM BOARD xiao-esp32s3");
-          ESP_LOGI("EM3390", "BOOT v1.0.0 boot=%lu saved=%lu overwritten=%lu", (unsigned long)id(boot_number), (unsigned long)a[1], (unsigned long)a[2]);
+          ESP_LOGI("SHWM", "SHWM MANAGED OTA V1");
+          ESP_LOGI("EM3390", "BOOT v1.0.2 boot=%lu saved=%lu overwritten=%lu", (unsigned long)id(boot_number), (unsigned long)a[1], (unsigned long)a[2]);
 
 esp32:
   variant: esp32s3
@@ -80,7 +81,31 @@ provisioning:
 
 improv_serial:
 
-# No network OTA in this factory candidate. Update through trusted USB only.
+# Managed OTA checks GitHub over HTTPS. Installation is initiated by the owner from HA.
+# Official board-specific managed updates. GitHub is the source; WordPress is not needed.
+# Only use this in the credential-free, unmodified factory configuration.
+http_request:
+  verify_ssl: true
+  timeout: 10s
+  buffer_size_rx: 2048
+  follow_redirects: true
+
+# No inbound OTA listener or hard-coded password.
+ota:
+  - platform: http_request
+
+# Home Assistant supplies the local clock for TLS validation.
+time:
+  - platform: homeassistant
+    id: shwm_update_clock
+
+update:
+  - platform: http_request
+    id: shwm_firmware_update
+    name: Firmware Update
+    source: https://raw.githubusercontent.com/smarthomewithme/shwm-weather-station-reader/firmware-updates/manifest-xiao-esp32s3.json
+    update_interval: 1h
+
 
 wifi:
   # The user provisions Wi-Fi through Improv over their USB cable.
@@ -180,7 +205,7 @@ cc1101:
             const bool hint=x.size()>=4u && x[0]==0xAA && !(x[1]&0xF0) &&
               id(station_key)!=0xFFFFFFFFu &&
               (((uint32_t(x[1]&15u)<<12)|(uint32_t(x[2])<<4)|(x[3]>>4))==id(station_key));
-            ESP_LOGD("EM3390","RF RAW REJECT v1.0.0 boot=%lu t=%lu reason=%s len=%u captured=%u RSSI=%.1f offset_hz=%.0f locked_hint=%u HEX=%s",
+            ESP_LOGD("EM3390","RF RAW REJECT v1.0.2 boot=%lu t=%lu reason=%s len=%u captured=%u RSSI=%.1f offset_hz=%.0f locked_hint=%u HEX=%s",
               (unsigned long)id(boot_number),(unsigned long)now,reason_names[unsigned(reason)],
               unsigned(x.size()),n,rssi,float(freq_offset),unsigned(hint),raw_hex);
           };
@@ -246,7 +271,7 @@ cc1101:
           if(!rf_dup) {
             slot->cycle=now;
             const bool foreign=id(station_key)!=0xFFFFFFFFu && id(station_key)!=key;
-            ESP_LOGD("EM3390","RF DISCOVERY v1.0.0 id=%03X ch=%u t=%lu dt_ms=%lu RSSI=%.1f offset_hz=%.0f flags=%X subtype=%u battery_low=%u pairing=%u temp_c_profile=%.1f H=%u W=%.1f D=%u rain=%.1f UV=%u lux=%u gust=%.1f foreign=%u HEX=%s",station,channel,(unsigned long)now,(unsigned long)interval_ms,rssi,float(freq_offset),flags,flags&3u,(flags>>3)&1u,(flags>>2)&1u,temp,humidity,wind*0.2f,dir,rain*0.2f,uv,lux,gust,unsigned(foreign),hex);
+            ESP_LOGD("EM3390","RF DISCOVERY v1.0.2 id=%03X ch=%u t=%lu dt_ms=%lu RSSI=%.1f offset_hz=%.0f flags=%X subtype=%u battery_low=%u pairing=%u temp_c_profile=%.1f H=%u W=%.1f D=%u rain=%.1f UV=%u lux=%u gust=%.1f foreign=%u HEX=%s",station,channel,(unsigned long)now,(unsigned long)interval_ms,rssi,float(freq_offset),flags,flags&3u,(flags>>3)&1u,(flags>>2)&1u,temp,humidity,wind*0.2f,dir,rain*0.2f,uv,lux,gust,unsigned(foreign),hex);
             char discovery[96];
             snprintf(discovery,sizeof(discovery),"%03X / CH%u | %s | flags=%X | RSSI=%.1f | offset=%.0f Hz",station,channel,foreign?"other":"selected/auto",flags,rssi,float(freq_offset));
             id(rf_discovery).publish_state(discovery);
@@ -288,7 +313,7 @@ cc1101:
             id(station_select_input).publish_state(selection);
             id(station_last_recovery).publish_state(event);
             id(station_recovery_count).publish_state(hist[0]);
-            ESP_LOGI("EM3390","RF RECOVERY v1.0.0 %s count=%lu absence_ms=%lu",event,(unsigned long)hist[0],(unsigned long)absence);
+            ESP_LOGI("EM3390","RF RECOVERY v1.0.2 %s count=%lu absence_ms=%lu",event,(unsigned long)hist[0],(unsigned long)absence);
           }
           // END RECOVERY POLICY
           if(id(station_key)==0xFFFFFFFFu) {
@@ -326,7 +351,7 @@ cc1101:
             id(replay_pending)=true;
           }
           char ident[16]; snprintf(ident,sizeof(ident),"%03X / CH%u",station,channel);
-          ESP_LOGD("EM3390","VALID v1.0.0 id=%03X ch=%u t=%lu RSSI=%.1f T=%.1f H=%u W=%.1f D=%u rain=%.1f UV=%u lux=%u gust=%.1f HEX=%s",station,channel,(unsigned long)now,rssi,temp,humidity,wind*0.2f,dir,rain*0.2f,uv,lux,gust,hex);
+          ESP_LOGD("EM3390","VALID v1.0.2 id=%03X ch=%u t=%lu RSSI=%.1f T=%.1f H=%u W=%.1f D=%u rain=%.1f UV=%u lux=%u gust=%.1f HEX=%s",station,channel,(unsigned long)now,rssi,temp,humidity,wind*0.2f,dir,rain*0.2f,uv,lux,gust,hex);
           id(last_hex).publish_state(hex);
           id(station_identity).publish_state(ident);
           id(valid_model).publish_state("EM3390 fixed Celsius");
@@ -1056,12 +1081,12 @@ interval:
     then:
       - lambda: |-
           const auto &raw=id(raw_reject_counts);
-          ESP_LOGD("EM3390","RF RAW SUMMARY v1.0.0 boot=%lu uptime=%lu length=%lu header=%lu channel=%lu weak=%lu checksum=%lu tail=%lu filler=%lu range=%lu foreign=%lu logged=%lu suppressed=%lu",
+          ESP_LOGD("EM3390","RF RAW SUMMARY v1.0.2 boot=%lu uptime=%lu length=%lu header=%lu channel=%lu weak=%lu checksum=%lu tail=%lu filler=%lu range=%lu foreign=%lu logged=%lu suppressed=%lu",
             (unsigned long)id(boot_number),(unsigned long)(millis()/1000),
             (unsigned long)raw[0],(unsigned long)raw[1],(unsigned long)raw[2],(unsigned long)raw[3],
             (unsigned long)raw[4],(unsigned long)raw[5],(unsigned long)raw[6],(unsigned long)raw[7],
             (unsigned long)raw[8],(unsigned long)id(raw_logged_count),(unsigned long)id(raw_suppressed_count));
-          ESP_LOGI("EM3390","HEARTBEAT v1.0.0 boot=%lu uptime=%lu RX=%lu candidates=%lu checksum=%lu validated=%lu cycles=%lu duplicates=%lu rejected=%lu wifi_disconnects=%lu archive=%lu",(unsigned long)id(boot_number),(unsigned long)(millis()/1000),(unsigned long)id(rx_count),(unsigned long)id(candidate_count),(unsigned long)id(checksum_count),(unsigned long)id(valid_count),(unsigned long)id(cycle_count),(unsigned long)id(duplicate_count),(unsigned long)id(rejected_count),(unsigned long)id(wifi_disconnects),(unsigned long)id(offline_archive)[1]);
+          ESP_LOGI("EM3390","HEARTBEAT v1.0.2 boot=%lu uptime=%lu RX=%lu candidates=%lu checksum=%lu validated=%lu cycles=%lu duplicates=%lu rejected=%lu wifi_disconnects=%lu archive=%lu",(unsigned long)id(boot_number),(unsigned long)(millis()/1000),(unsigned long)id(rx_count),(unsigned long)id(candidate_count),(unsigned long)id(checksum_count),(unsigned long)id(valid_count),(unsigned long)id(cycle_count),(unsigned long)id(duplicate_count),(unsigned long)id(rejected_count),(unsigned long)id(wifi_disconnects),(unsigned long)id(offline_archive)[1]);
   - interval: 5s
     then:
       - lambda: |-

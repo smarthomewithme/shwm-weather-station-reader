@@ -48,6 +48,7 @@ jobs:
             yaml="variants/$BOARD.yaml"
           fi
           python3 tools/prepare_release_yaml.py "$yaml" "$BOARD" "$VERSION"
+          cp "$yaml" build-output/firmware.yaml
           image=ghcr.io/esphome/esphome:2026.12.2
           docker pull "$image"
           docker image inspect --format '{{json .RepoDigests}}' "$image" > build-output/docker-image.txt
@@ -65,6 +66,10 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4
+        with:
+          path: source
+          fetch-depth: 0
       - uses: actions/download-artifact@v4
         with:
           pattern: release-*
@@ -85,6 +90,14 @@ jobs:
               assert r['project']=='weather-station-reader' and r['repository']==os.environ['GITHUB_REPOSITORY']
               b=(d/r['bundle']['name']).read_bytes()
               assert len(b)==r['bundle']['bytes'] and sha(b)==r['bundle']['sha256']
+              import base64
+              o=json.loads((d/"ota-index.json").read_text())
+              app=(d/"firmware.ota.bin").read_bytes()
+              factory=base64.b64decode(json.loads(b)["image_b64"],validate=True)
+              assert o["board"]==board and o["version"]==os.environ["VERSION"] and o["commit"]==os.environ["COMMIT"]
+              assert len(app)==o["bytes"] and sha(app)==o["sha256"] and hashlib.md5(app).hexdigest()==o["md5"] and app==factory[65536:]
+              assert ("manifest-"+board+".json").encode() in app and b"SHWM MANAGED OTA V1\0" in app
+              assert sha(factory[32768:36864])==o["partition_sha256"]
           PY
       - name: Create immutable board releases (not public-install approvals)
         env:
@@ -101,5 +114,35 @@ jobs:
               echo "::error::Release $tag already exists; choose a fresh RELEASE_VERSION. No files replaced."
               exit 1
             fi
-            gh release create "$tag" --repo "$GITHUB_REPOSITORY" --target "$COMMIT" --prerelease --title "Weather Reader $VERSION - $board" --notes "Compiled candidate for $board. Physical acceptance pending. Website installer remains gated." "$dir/shwm-release.json" "$dir/shwm-firmware-weather-station-reader-bundle.json"
+            gh release create "$tag" --repo "$GITHUB_REPOSITORY" --target "$COMMIT" --prerelease --title "Weather Reader $VERSION - $board" --notes "Compiled candidate for $board. Physical acceptance pending. Available as a candidate; hardware testing is not confirmed." "$dir/shwm-release.json" "$dir/shwm-firmware-weather-station-reader-bundle.json" "$dir/firmware.ota.bin" "$dir/ota-index.json" "$dir/firmware.yaml"
           done
+      - name: Generate GitHub-only update manifests
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          COMMIT: ${{ github.sha }}
+        run: python3 source/tools/build_ota_feed.py candidates ota-staging "$VERSION" "$COMMIT"
+      - name: Switch GitHub update feed atomically
+        working-directory: source
+        shell: bash
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          git config user.name "SHWM Firmware Bot"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          if git ls-remote --exit-code --heads origin firmware-updates >/dev/null; then
+            git fetch origin refs/heads/firmware-updates:refs/remotes/origin/firmware-updates
+            git switch -C firmware-updates origin/firmware-updates
+          else
+            git switch --orphan firmware-updates
+          fi
+          for board in esp32dev esp32c3-supermini xiao-esp32s3 esp32s3-devkitc-1-n8 xiao-esp32c6; do
+            dst="binaries/$board/$VERSION"
+            [[ ! -e "$dst" ]] || { echo "::error::OTA version already exists for $board"; exit 1; }
+            mkdir -p "$dst"
+            cp "../ota-staging/$dst/firmware.ota.bin" "$dst/"
+            cp "../ota-staging/manifest-$board.json" "manifest-$board.json"
+          done
+          git add binaries/ manifest-*.json
+          git commit -m "Publish managed OTA manifests for $VERSION"
+          git push origin HEAD:firmware-updates
