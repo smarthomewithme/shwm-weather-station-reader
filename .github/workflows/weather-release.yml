@@ -2,7 +2,7 @@ name: Weather Reader - publish verified GitHub build candidates
 on:
   push:
     branches: [main]
-    paths: ['RELEASE_VERSION']
+    paths: ['RELEASE_VERSION', '.github/workflows/weather-release.yml']
   workflow_dispatch:
 permissions:
   contents: read
@@ -56,6 +56,7 @@ jobs:
           docker run --rm -v "$PWD:/config" "$image" compile "$yaml" 2>&1 | tee build-output/build.log
           python3 tools/package_release.py --board "$BOARD" --version "$VERSION"
       - uses: actions/upload-artifact@v4
+        if: always()
         with:
           name: release-${{ matrix.board }}
           path: build-output/
@@ -138,6 +139,9 @@ jobs:
           fi
           for board in esp32dev esp32c3-supermini xiao-esp32s3 esp32s3-devkitc-1-n8 xiao-esp32c6; do
             dst="binaries/$board/$VERSION"
+            if [[ -f "manifest-$board.json" ]]; then
+              python3 -c 'import json,sys; old=json.load(open(sys.argv[1]))["version"]; assert tuple(map(int,sys.argv[2].split(".")))>tuple(map(int,old.split("."))),"OTA versions must increase"' "manifest-$board.json" "$VERSION"
+            fi
             [[ ! -e "$dst" ]] || { echo "::error::OTA version already exists for $board"; exit 1; }
             mkdir -p "$dst"
             cp "../ota-staging/$dst/firmware.ota.bin" "$dst/"

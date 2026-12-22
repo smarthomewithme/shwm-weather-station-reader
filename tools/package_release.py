@@ -57,7 +57,7 @@ def main():
     if any(v!=255 for v in raw[end:]): raise ValueError("Unexpected trailing data")
     b=raw[:end];app=b[65536:]
     # A managed OTA update must retain the exact partition map and the same app bytes.
-    expected_partition={4:"f325abdf110d1d8d92948911a0a0f332009a07684ceede870d9972514cdc4b6a",8:"b5497613a534fc7dc709dc8c1f8e15f56ed6cb34ad22909e70cd53a33bbfa"}[mb]
+    expected_partition={4:"f325abdf110d1d8d92948911a0a0f332009a07684ceede870d9972514cdc4b6a",8:"b5497613a534fc7dc709dc8c1f8e15f56ed6dd6cb34ad22909e70cd53a33bbfa"}[mb]
     if sha(b[32768:36864])!=expected_partition: raise ValueError("OTA partition map changed; requires a new USB installation")
     if len(app)>(1835008 if mb==4 else 3932160): raise ValueError("OTA app exceeds slot")
     ota_path=images[0].with_name("firmware.ota.bin")
