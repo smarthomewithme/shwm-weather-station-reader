@@ -1,0 +1,7 @@
+secrets.yaml
+.esphome/
+.platformio/
+build-output/
+__pycache__/
+*.bin
+*.log
